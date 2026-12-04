@@ -58,7 +58,7 @@ def get_dat_from_file47(filename, log):
         line = file47.readline()
         if "OPEN" not in line:
             log.write(
-                "Please check your molecular system (geometry, charge, ab initio input)"
+                "Please check your molecular system (geometry, charge, ab initio input)\n"
             )
             sys.exit(
                 "FILE47 contains the closed shell calculation. SHI-match requires open shell calculation."
@@ -76,7 +76,7 @@ def get_dat_from_file47(filename, log):
         else:
             sys.exit("Failed to parse NBAS from FILE47")
 
-        log.write(f"\n\n\nNumber of basis functions (NBAS): {nbas}\n")
+        log.write(f"\nNumber of basis functions (NBAS): {nbas}\n")
         while line:
             if "$LCAOMO" in line.upper():
                 a_coef, b_coef = get_square_matrix_file47(file47, 2, nbas)

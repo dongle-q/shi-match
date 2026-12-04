@@ -7,11 +7,7 @@ import time
 from functools import reduce
 
 import jax
-import jax.numpy as jnp
 import numpy as np
-import scipy.linalg as la
-from jax.scipy.linalg import expm
-from scipy.optimize import minimize
 
 from file47_parser import get_dat_from_file47
 from gaussian_io import write_fchk
@@ -22,7 +18,7 @@ from orbital_matching import (
     minimize_rotation,
     parse_target_lumos,
 )
-from printing_utils import print_overlap
+from printing_utils import RULE_WIDTH, print_overlap, write_header
 
 start_time = time.time()
 
@@ -66,20 +62,11 @@ parser.add_argument(
 )
 
 parser.add_argument(
-    "--match-method",
-    choices=["minimize", "closed"],
-    default="minimize",
-    help="How the occ. MOs are rotated for --target-lumos. minimize: minimize ||S'^2 - 1|| so that all occ. MOs "
-    "are matched one-to-one (falls back to closed if the occ. sets cannot be matched one-to-one). closed: build "
-    "the best partner of each target directly and keep the other occ. MOs as close to canonical as possible "
-    "(default: minimize).",
-)
-
-parser.add_argument(
-    "--homo-threshold",
+    "--overlap-threshold",
     type=float,
     default=0.95,
-    help="Warn if |<canonical HOMO|transformed HOMO>| is below this value (default: 0.95).",
+    help="Overlap threshold (0 < value <= 1) for alpha-beta pairs: virt.-virt. targets with a larger overlap are "
+    "paired directly; warn if a matched pair or |<canonical HOMO|transformed HOMO>| is smaller. Default: 0.95",
 )
 
 parser.add_argument(
@@ -103,9 +90,12 @@ parser.add_argument(
 )
 
 args = parser.parse_args()
-
+if not 0.0 < args.overlap_threshold <= 1.0:
+    parser.error("--overlap-threshold must be in (0, 1].")
 
 # JAX setup
+# IMPORTANT: default JAX is float32, while numpy and scipy are float64.
+jax.config.update("jax_enable_x64", True)
 
 if args.hardware is None:
     jax.config.update("jax_platforms", "cpu")
@@ -151,13 +141,16 @@ if args.file47 is None:
         sys.exit()
     else:
         file47 = file47s[0]
-log.write(f"\nGENNBO file  : {file47.split('/')[-1]}\n")
-log.write(f"Work directory : {current_directory} \n")
+log.write(
+    f"\nGENNBO file    : {file47.split('/')[-1]}\n"
+    f"Work directory : {current_directory}\n"
+)
 # -----------------------------------------------------------------------------
 
 HARTREE_TO_EV = 27.2113245702
 
-def match_orbital(ovlp_row, threshold=0.97):
+def match_orbital(ovlp_row, threshold=None):
+    threshold = OVERLAP_THRESHOLD if threshold is None else threshold
     max_idx = np.argmax(abs(ovlp_row))
     max_ovlp = ovlp_row[max_idx]
     if abs(max_ovlp) >= threshold:
@@ -183,91 +176,26 @@ a_homo_idx = n_alpha_elec - 1
 b_homo_idx = n_beta_elec - 1
 b_sumo_idx = n_beta_elec
 
-log.write("\n")
 log.write(f"""
-                 Alpha electrons: {n_alpha_elec}
-                  Beta electrons: {n_beta_elec}
-                Alpha HOMO index: {a_homo_idx + 1}
-                 Beta HOMO index: {b_homo_idx + 1}
-          Lowest Beta SUMO index: {b_sumo_idx + 1}
-                            2S+1: {n_unpaired + 1}""")
+         Alpha electrons: {n_alpha_elec}
+          Beta electrons: {n_beta_elec}
+        Alpha HOMO index: {a_homo_idx + 1}
+         Beta HOMO index: {b_homo_idx + 1}
+  Lowest Beta SUMO index: {b_sumo_idx + 1}
+                    2S+1: {n_unpaired + 1}
+""")
 
-# Overlap between all alpha and all beta MOs
+# Overlap between all alpha (occ. + vir.) and all beta (occ. + vir.)
 S_ab_0 = reduce(np.dot, (C_a_full, S_bf, C_b_full.T))
 
-log.write("\nINITIAL OVERLAP\n")
-log.write("=====================\n")
+write_header(log, "INITIAL OVERLAP")
 print_overlap(S_ab_0, 10, False, log, n_alpha_elec, a_homo_idx, b_homo_idx)
 
-
-log.write("\n")
-
-# Rotation space: all alpha occupied MOs, and beta occupied MOs + beta SUMOs
-n_rot = n_alpha_elec
-C_a_rot = C_a_full.T[:, :n_rot]
-C_b_rot = C_b_full.T[:, :n_rot]
-S_ab_0_occ = S_ab_0[:n_rot, :n_rot]
-
-
-def check_permuted_identity(ovlp, threshold=0.05):
-    abs_ovlp = abs(ovlp)
-    n_orbital = abs_ovlp.shape[0]
-    strong_ovlp_idx = []
-    for orb_idx in range(n_orbital):
-        max_idx = np.argmax(abs_ovlp[orb_idx])
-        if abs_ovlp[orb_idx, max_idx] < (1.0 - threshold):
-            return False  # No element close to 1
-        strong_ovlp_idx.append(max_idx)
-
-    # Check if all strong overlap are unique [set in Python will remove duplicates]
-    if len(set(strong_ovlp_idx)) != n_orbital:
-        return False
-
-    # Sort rows by their strong overlap index --> Create a identity permuted matrix
-    permuted_ovlp = abs_ovlp[np.argsort(strong_ovlp_idx)]
-
-    # Verify
-    for i in range(n_orbital):
-        if permuted_ovlp[i, i] < (1.0 - threshold):
-            return False
-        for j in range(n_orbital):
-            if i != j and permuted_ovlp[i, j] > threshold:
-                return False
-    return True
-
-
-def antisymm_mat_from_vec(vec):
-    antisym = jnp.zeros((n_rot, n_rot))
-    antisym = antisym.at[jnp.triu_indices(n_rot, k=1)].set(vec)
-    return antisym - antisym.T
-
-
-def objective(vec, ovlp):
-    # Rotation matrix R = exp(W), W antisymmetric
-    rotation = expm(antisymm_mat_from_vec(vec))
-    # Compute S' = C'_alpha.T S_ao C_beta
-    #            = (C_alpha * R).T S_ao C_beta
-    #            = R.T C_alpha.T S_ao C_beta
-    rotated_ovlp = jnp.dot(rotation.T, ovlp)
-    # Squared Frobenius norm of S'^2 - I
-    return jnp.sum(jnp.square(rotated_ovlp**2 - jnp.eye(n_rot)))
-
-
-# Compute initial guess for optimization
-# Use SVD to compute initial rotation matrix, then logm to get initial W matrix
-U, sigma, Vt = np.linalg.svd(S_ab_0_occ)
-if min(sigma)<0.5:
-    log.writelines("Alpha and beta space are mismatched. No rotation can make the overlap matrix as 1.")
-    log.writelines("min(sigma)<0.5 where overlap S0=U.sigma.Vt (SVD)")
-    sys.exit("ERROR: possibly targeting the wrong orbitals.")
-W0 = np.real(la.logm(U @ Vt))
-X0 = W0[np.triu_indices_from(W0, k=1)]
-
-
-VIRT_PAIR_THRESHOLD = (
-    0.95  # alpha and beta targets with this overlap are paired directly
-)
-PAIR_WARN_THRESHOLD = 0.95  # warn if a matched pair has a smaller overlap
+# Overlap threshold to warn if a pair does not match
+OVERLAP_THRESHOLD = args.overlap_threshold
+# If there's a solution match alpha-beta to get S ~ 1, sigmas in SVD should be near 1
+# If any sigma < SPACE_ERROR_THRESHOLD, it means there's no way to rotate alpha to beta space.
+SPACE_ERROR_THRESHOLD = 0.5
 
 
 def mo_energies(coef, fock):
@@ -303,9 +231,11 @@ def classify_shi(somo_is_homo, shi_gap, own_homo_ener, other_homo_ener):
 
 def match_targets(a_targ_idx, b_targ_idx):
     """
-    Step 0: [multiple targets only] check if alpha-beta vir. overlap is high --> non SHI
-    Step 1: rotate alpha occ. to match the remaining beta targets.
-    Step 2: rotate beta occ. to match the remaining alpha targets, excluding the frozen pairs (from step 1).
+    Step 0: Check  VIR. ALPHA and VIR. BETA (only for multiple target)
+    Step 1: Rotate OCC. ALPHA --> match BETA SUMOs
+    Step 2: Rotate OCC. BETA  --> ALPHA SUMOs.
+
+    Note: in Step 2, we ignore frozen matched pairs from Step 1.
     """
     C_a_occ = C_a_full.T[:, :n_alpha_elec]
     C_b_occ = C_b_full.T[:, :n_beta_elec]
@@ -315,18 +245,34 @@ def match_targets(a_targ_idx, b_targ_idx):
     a_mix = np.eye(len(a_targ_idx))
     b_mix = np.eye(len(b_targ_idx))
 
-    log.write("====================================\n")
-    log.write("          TARGET MATCHING\n")
-    log.write("====================================\n")
+    write_header(log, "TARGET MATCHING")
+    target_labels = [lumo_label("a", i) for i in a_targ_idx] + [
+        lumo_label("b", i) for i in b_targ_idx
+    ]
     log.write(
-        "Targets: "
-        + ", ".join(
-            [lumo_label("a", i) for i in a_targ_idx]
-            + [lumo_label("b", i) for i in b_targ_idx]
-        )
-        + "\n"
+        f"Targets: {', '.join(target_labels)}\n"
+        f"Overlap threshold: {OVERLAP_THRESHOLD}\n"
     )
-    log.write(f"Method : {args.match_method}\n\n")
+
+    # Space check: (alpha occ. + alpha targets) vs (beta occ. + beta targets).
+    # SVD: all close to 1
+    # This check is different from initial guess, which uses only OCC. space.
+    space_sigma = np.linalg.svd(
+        np.hstack((C_a_occ, C_a_targets)).T @ S_bf @ np.hstack((C_b_occ, C_b_targets)),
+        compute_uv=False,
+    )
+    log.write(
+        f"\nSpace check: alpha occ. + targets ({n_alpha_elec + len(a_targ_idx)} MOs) vs "
+        f"beta occ. + targets ({n_beta_elec + len(b_targ_idx)} MOs)\n"
+        f"             smallest singular value = {space_sigma.min():.4f}\n"
+    )
+    if space_sigma.min() < SPACE_ERROR_THRESHOLD:
+        log.write(
+            f"ERROR: smallest singular value < {SPACE_ERROR_THRESHOLD}: the alpha and beta spaces do not "
+            "match, there's no rotation to pair them. Please check the targets.\n"
+        )
+        log.close()
+        sys.exit("ERROR: Mismatched space. HINT: Possibly targeting the wrong orbitals.")
 
     # Step 0: alpha target <-> beta target -------------------------------------------------
     n_vv = 0
@@ -336,11 +282,11 @@ def match_targets(a_targ_idx, b_targ_idx):
             C_a_targets, a_mix = C_a_targets @ U, a_mix @ U
         if len(b_targ_idx) >= 2:
             C_b_targets, b_mix = C_b_targets @ Wt.T, b_mix @ Wt.T
-        n_vv = int(np.sum(sigma >= VIRT_PAIR_THRESHOLD))
+        n_vv = int(np.sum(sigma >= OVERLAP_THRESHOLD))
         log.write(
-            "Step 0: overlap between alpha and beta targets (singular values): "
+            "\nStep 0: overlap between alpha and beta targets (singular values): "
             + ", ".join(f"{value:.4f}" for value in sigma)
-            + f"\n        {n_vv} virt.-virt. pair(s) (>= {VIRT_PAIR_THRESHOLD})\n\n"
+            + f"\n        {n_vv} virt.-virt. pair(s) (>= {OVERLAP_THRESHOLD})\n"
         )
     n_a_rem = len(a_targ_idx) - n_vv
     n_b_rem = len(b_targ_idx) - n_vv
@@ -348,16 +294,16 @@ def match_targets(a_targ_idx, b_targ_idx):
     # Closed form: best occ. partners of the remaining targets -------------------------------
     R_a, a_slots = np.eye(n_alpha_elec), []
     R_b, b_slots = np.eye(n_beta_elec), []
+    best_lines = []
     if n_b_rem > 0:
         U_a, sigma_b, W_b = best_partners(C_a_occ, C_b_targets[:, n_vv:], S_bf)
         if n_b_rem >= 2:
             C_b_targets[:, n_vv:] = C_b_targets[:, n_vv:] @ W_b
             b_mix[:, n_vv:] = b_mix[:, n_vv:] @ W_b
         R_a, a_slots = complete_rotation(U_a)
-        log.write(
+        best_lines.append(
             "Best possible overlap of the beta targets with alpha occ.: "
             + ", ".join(f"{value:.4f}" for value in sigma_b)
-            + "\n"
         )
     if n_a_rem > 0:
         U_b, sigma_a, W_a = best_partners(C_b_occ, C_a_targets[:, n_vv:], S_bf)
@@ -365,46 +311,43 @@ def match_targets(a_targ_idx, b_targ_idx):
             C_a_targets[:, n_vv:] = C_a_targets[:, n_vv:] @ W_a
             a_mix[:, n_vv:] = a_mix[:, n_vv:] @ W_a
         R_b, b_slots = complete_rotation(U_b)
-        log.write(
+        best_lines.append(
             "Best possible overlap of the alpha targets with beta occ.: "
             + ", ".join(f"{value:.4f}" for value in sigma_a)
-            + "\n"
         )
-    log.write("\n")
+    if best_lines:
+        log.write("\n" + "\n".join(best_lines) + "\n")
 
     # Minimization: match all occ. MOs one-to-one, partners in the closed-form slots ---------
-    if args.match_method == "minimize":
-        n_a_left = n_alpha_elec - len(a_slots)
-        n_b_left = n_beta_elec - len(b_slots)
-        if n_a_left != n_b_left:
+    n_a_left = n_alpha_elec - len(a_slots)
+    n_b_left = n_beta_elec - len(b_slots)
+    if n_a_left != n_b_left:
+        log.write(
+            f"\nWARNING: {n_a_left} alpha occ. and {n_b_left} beta occ. MOs are left after taking out the "
+            "partners of the targets, so they cannot be matched one-to-one.\n"
+            "         Add targets of the other spin (e.g. the beta SUMOs). Using the closed-form result.\n"
+        )
+    else:
+        if n_b_rem > 0:
+            # Step 1: rotate alpha occ. Reference: beta targets in the partner slots, beta occ.
+            # (without the partners of the alpha targets) in the other slots
+            log.write("\nStep 1: rotate alpha occ. to match the beta targets\n")
+            a_others = [i for i in range(n_alpha_elec) if i not in a_slots]
+            b_ref = np.empty((C_a_occ.shape[0], n_alpha_elec))
+            b_ref[:, a_slots] = C_b_targets[:, n_vv:]
+            b_ref[:, a_others] = np.delete(C_b_occ @ R_b, b_slots, axis=1)
+            R_a, _ = minimize_rotation(C_a_occ.T @ S_bf @ b_ref, log)
+        if n_a_rem > 0:
+            # Step 2: rotate beta occ. Reference: alpha targets in the partner slots, alpha occ.
+            # without the frozen partners of the beta targets in the other slots
             log.write(
-                f"WARNING: {n_a_left} alpha occ. and {n_b_left} beta occ. MOs are left after taking out the "
-                "partners of the targets, so they cannot be matched one-to-one.\n"
-                "         Add targets of the other spin (e.g. the beta SUMOs). Using the closed-form result.\n\n"
+                "\nStep 2: rotate beta occ. to match the alpha targets (step 1 pairs frozen)\n"
             )
-        else:
-            if n_b_rem > 0:
-                # Step 1: rotate alpha occ. Reference: beta targets in the partner slots, beta occ.
-                # (without the partners of the alpha targets) in the other slots
-                log.write("Step 1: rotate alpha occ. to match the beta targets\n")
-                a_others = [i for i in range(n_alpha_elec) if i not in a_slots]
-                b_ref = np.empty((C_a_occ.shape[0], n_alpha_elec))
-                b_ref[:, a_slots] = C_b_targets[:, n_vv:]
-                b_ref[:, a_others] = np.delete(C_b_occ @ R_b, b_slots, axis=1)
-                R_a, _ = minimize_rotation(C_a_occ.T @ S_bf @ b_ref, log)
-                log.write("\n")
-            if n_a_rem > 0:
-                # Step 2: rotate beta occ. Reference: alpha targets in the partner slots, alpha occ.
-                # without the frozen partners of the beta targets in the other slots
-                log.write(
-                    "Step 2: rotate beta occ. to match the alpha targets (step 1 pairs frozen)\n"
-                )
-                b_others = [i for i in range(n_beta_elec) if i not in b_slots]
-                a_ref = np.empty((C_b_occ.shape[0], n_beta_elec))
-                a_ref[:, b_slots] = C_a_targets[:, n_vv:]
-                a_ref[:, b_others] = np.delete(C_a_occ @ R_a, a_slots, axis=1)
-                R_b, _ = minimize_rotation(C_b_occ.T @ S_bf @ a_ref, log)
-                log.write("\n")
+            b_others = [i for i in range(n_beta_elec) if i not in b_slots]
+            a_ref = np.empty((C_b_occ.shape[0], n_beta_elec))
+            a_ref[:, b_slots] = C_a_targets[:, n_vv:]
+            a_ref[:, b_others] = np.delete(C_a_occ @ R_a, a_slots, axis=1)
+            R_b, _ = minimize_rotation(C_b_occ.T @ S_bf @ a_ref, log)
 
     C_a_occ_f = C_a_occ @ R_a
     C_b_occ_f = C_b_occ @ R_b
@@ -418,9 +361,9 @@ def match_targets(a_targ_idx, b_targ_idx):
         @ np.delete(C_b_occ_f, b_slots, axis=1),
         compute_uv=False,
     )
-    n_small = int(np.sum(rest_sigma < PAIR_WARN_THRESHOLD))
+    n_small = int(np.sum(rest_sigma < OVERLAP_THRESHOLD))
     log.write(
-        f"Remaining alpha occ. / beta occ. MOs: {n_small} singular value(s) below {PAIR_WARN_THRESHOLD} "
+        f"\nRemaining alpha occ. / beta occ. MOs: {n_small} singular value(s) below {OVERLAP_THRESHOLD} "
         f"(smallest {rest_sigma.min():.4f})\n"
     )
     if n_small > 0:
@@ -437,12 +380,11 @@ def match_targets(a_targ_idx, b_targ_idx):
     ):
         coef = abs(rotation[canon_homo, homo_slot])
         log.write(f"|<canonical {spin} HOMO|transformed {spin} HOMO>| = {coef:.4f}\n")
-        if coef < args.homo_threshold:
+        if coef < OVERLAP_THRESHOLD:
             log.write(
                 f"WARNING: The transformed {spin} HOMO is not the canonical {spin} HOMO "
-                f"(coefficient {coef:.4f} < {args.homo_threshold}).\n"
+                f"(coefficient {coef:.4f} < {OVERLAP_THRESHOLD}).\n"
             )
-    log.write("\n")
 
     # Full transformed MO sets (rows = MOs): occ. sorted by energy, targets at their positions
     a_order = np.argsort(a_occ_ener)
@@ -455,6 +397,23 @@ def match_targets(a_targ_idx, b_targ_idx):
     b_full_coef[:n_beta_elec] = C_b_occ_f[:, b_order].T
     a_full_coef[a_pos] = C_a_targets.T
     b_full_coef[b_pos] = C_b_targets.T
+
+    # Sanity check: the transformation must be unitary and must not mix occ. and virt. MOs
+    log.write("\nUnitarity check (max. absolute deviation):\n")
+    for spin, full_coef, canon_coef, n_occ in (
+        ("alpha", a_full_coef, C_a_full, n_alpha_elec),
+        ("beta", b_full_coef, C_b_full, n_beta_elec),
+    ):
+        # C' S C'^T = I  and  <transformed occ.|canonical virt.> = 0
+        ortho_err = abs(full_coef @ S_bf @ full_coef.T - np.eye(nbas)).max()
+        mix_err = abs(full_coef[:n_occ] @ S_bf @ canon_coef[n_occ:].T).max()
+        log.write(
+            f"  {spin:<5s}: |C'.S.C'^T - 1| = {ortho_err:.1e},  "
+            f"|<occ.'|canonical virt.>| = {mix_err:.1e}\n"
+        )
+        if max(ortho_err, mix_err) > 1e-6:
+            log.write(f"WARNING: the {spin} transformation is not unitary within the occ. space.\n")
+
     a_full_ener = mo_energies(a_full_coef.T, F_a)
     b_full_ener = mo_energies(b_full_coef.T, F_b)
 
@@ -490,25 +449,22 @@ def match_targets(a_targ_idx, b_targ_idx):
 
     n_show = max([n_alpha_elec] + [i + 1 for i in a_targ_idx + b_targ_idx])
     final_ovlp = a_full_coef[:n_show] @ S_bf @ b_full_coef[:n_show].T
-    log.write("\nFINAL OVERLAP\n")
-    log.write("=====================\n")
+    write_header(log, "FINAL OVERLAP")
     print_overlap(final_ovlp, 10, True, log, n_show, a_homo_idx, b_homo_idx)
 
-    log.write("\n\n")
-    log.write("======================================================================\n")
-    log.write("                         MATCHED PAIRS\n")
-    log.write("======================================================================\n")
+    write_header(log, "MATCHED PAIRS")
     log.write(
         "type             alpha      beta        S_ij   E_alpha(eV)  E_beta(eV)\n"
+        + "-" * RULE_WIDTH
+        + "\n"
     )
-    log.write("----------------------------------------------------------------------\n")
     for kind, a_idx, b_idx in pairs:
         ovlp = a_full_coef[a_idx] @ S_bf @ b_full_coef[b_idx]
         log.write(
             f"{kind:<15s}  {a_label(a_idx):<9s}  {b_label(b_idx):<9s} {ovlp:>7.4f}  "
             f"{a_full_ener[a_idx]:>11.3f}  {b_full_ener[b_idx]:>10.3f}\n"
         )
-        if abs(ovlp) < PAIR_WARN_THRESHOLD:
+        if abs(ovlp) < OVERLAP_THRESHOLD:
             log.write(
                 f"WARNING: {a_label(a_idx)} and {b_label(b_idx)} overlap only {abs(ovlp):.4f}.\n"
             )
@@ -516,17 +472,13 @@ def match_targets(a_targ_idx, b_targ_idx):
     # SHI gaps of the occ.-virt. pairs
     a_homo_ener = a_occ_ener[a_homo_slot]
     b_homo_ener = b_occ_ener[b_homo_slot]
-    log.write("\n\n")
-    log.write("======================================================================\n")
-    log.write("                              SHI GAP\n")
-    log.write("======================================================================\n")
+    write_header(log, "SHI GAP")
     log.write(
         f"Transformed HOMO (eV): alpha {a_homo_ener:.4f}, beta {b_homo_ener:.4f}\n\n"
-    )
-    log.write(
         "SOMO        SUMO         E_HOMO     E_SOMO     E_SUMO   SHI gap  class\n"
+        + "-" * RULE_WIDTH
+        + "\n"
     )
-    log.write("----------------------------------------------------------------------\n")
     for kind, a_idx, b_idx in pairs:
         if kind == "virt-virt":
             continue
@@ -593,5 +545,5 @@ except ValueError as error:
 match_targets(a_targets, b_targets)
 
 
-log.write(f"\n\nTotal elapsed time: {time.time() - start_time:.1f} seconds\n")
+log.write(f"\nTotal elapsed time: {time.time() - start_time:.1f} seconds\n")
 log.close()

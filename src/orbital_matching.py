@@ -90,11 +90,11 @@ def minimize_rotation(ovlp, log):
         log.write(f"{step:<4d}   {objective(xk):>13.8f} \n")
         step += 1
 
-    log.write("====================\n")
-    log.write("    CONVERGENCE\n")
-    log.write("====================\n")
-    log.write("step      obj. func.\n")
-    log.write("--------------------\n")
+    log.write(
+        "CONVERGENCE\n"
+        "step      obj. func.\n"
+        "--------------------\n"
+    )
 
     result = minimize(
         lambda v: np.asarray(objective(v)),
@@ -104,8 +104,11 @@ def minimize_rotation(ovlp, log):
         callback=callback_func,
     )
     final_obj = float(objective(result.x))
-    log.write("\n")
-    log.write(f"The minimization is done after {result.nit} steps.\n")
-    log.write(f"Squared Frobenius norm ||S^2-1||2F  =  {final_obj:.5f} \n")
-    log.write("--------------------\n")
+    log.write(
+        "--------------------\n"
+        f"The minimization is done after {result.nit} steps: {result.message}\n"
+        f"Squared Frobenius norm ||S^2-1||2F  =  {final_obj:.5e}\n"
+    )
+    if not result.success:
+        log.write("WARNING: the minimization did not converge.\n")
     return np.asarray(rotation_from_vec(result.x)), final_obj

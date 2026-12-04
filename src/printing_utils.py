@@ -1,3 +1,12 @@
+RULE_WIDTH = 70
+
+
+def write_header(log, title, width=RULE_WIDTH):
+    # Section header, preceded by one blank line
+    rule = "=" * width
+    log.write(f"\n{rule}\n{title.center(width).rstrip()}\n{rule}\n")
+
+
 def format_overlap(value, is_final, b_idx, b_homo_idx):
     # 1% is the threshold. If ovlp < 1% --> print nothing
     if abs(value) < 0.01:
