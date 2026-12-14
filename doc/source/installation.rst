@@ -1,17 +1,9 @@
 Installation
 =============
 
-SHI-match requires these Python dependencies:
+SHI-match requires this Python dependency:
 
-- JAX
 - Numpy
-- Scipy
-
-It is highly recommended that you install these packages with pip::
-
-    pip install jax numpy scipy
-
-For around 500 orbitals, SHI-match runs within 20 seconds on CPU. Therefore, the performance is quite good.
 
 SHI-match can be downloaded via git command::
 
@@ -21,6 +13,10 @@ To update the code, simply run::
 
     git pull
 
-You can put the code in PATH by adding the following line to your shell configuration file (e.g. ``~/.bashrc``)::
+Run the command from the repository root with::
 
-    export PATH=$PATH:/path/to/shi-match
+    src/shi-match.py <file47>
+
+Alternatively, add the ``src`` directory to ``PATH`` in your shell configuration file (e.g. ``~/.bashrc``)::
+
+    export PATH=$PATH:/path/to/shi-match/src

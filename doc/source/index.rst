@@ -6,7 +6,7 @@
 SHI-match
 =======================
 
-SHI-match is a Python tool that uses automatic differentiation, conjugate gradient, and singular value decomposition
+SHI-match is a Python tool that uses singular value decomposition
 to match beta-SUMO and alpha-SOMO for open-shell molecules.
 
 
