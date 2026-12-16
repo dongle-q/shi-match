@@ -1,0 +1,35 @@
+echo
+start OOC-CH2-O2
+# Geometry mO2C-CH2-O2dot n=1
+# Taken from SI: https://doi.org/10.1021/acs.jctc.3c00256
+
+title "mO2C-CH2-O2dot"
+charge -1
+
+geometry units angstroms print xyz
+O        2.5287990       -0.1520790       -0.0001960
+O        1.3368920        0.4108790        0.0001590
+C        0.2596000       -0.5859620        0.0001550
+C       -1.1619180        0.0476870       -0.0000120
+O       -2.0415980       -0.8400720       -0.0000940
+O       -1.2476120        1.2854070       -0.0000410
+H        0.4009100       -1.2016040        0.8887910
+H        0.4011550       -1.2018240       -0.8882770
+end
+
+basis spherical 
+ * library def2-sv(p)
+end 
+
+dft
+ odft
+ mult 2
+ xc pbe0
+ convergence energy 1e-8 nolevelshifting
+end 
+
+property
+ nbofile 1
+end
+
+task dft property
