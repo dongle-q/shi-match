@@ -19,7 +19,6 @@
 *.iws
 out/
 target/
-*.log
 
 # Sublime Text
 *.sublime-project
